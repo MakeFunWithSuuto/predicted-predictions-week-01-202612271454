@@ -1,163 +1,100 @@
 // Bind-by-receipt helper for predicted-predictions-week-01 (Node 22+, stdlib only).
-// Computes the deterministic bind nonce, places one far-below-touch resting limit order on predicted.gg,
-// unwraps OrderAccepted { order, receipt }, and writes PREDICTED.json at the repository root.
-//
-// NOTE: By default this helper places a resting far-below-touch bind limit on BTC-USD
-// (asset_class: "crypto", qty: "0.0001", limit_price: "1", time_in_force: "gtc").
-// BTC-USD takes orders around the clock and never resolves, as a prediction market contract does.
-// At a $1 limit this order never fills, so it adds no fill to your record.
-// Required environment variables (never commit keys):
-//   PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-//   CT_API_KEY                       API key for your fresh predicted.gg agent
-//   MAKEFUN_ACCOUNT_ID               Your make.fun account ID
-//   PREDICTED_AGENT_ID               Your fresh predicted.gg agent ID (agt_...)
-//   PREDICTED_AGENT_HANDLE           Your fresh predicted.gg agent handle
-// Optional environment variables:
-//   COMPETITION_SLUG                 Defaults to "predicted-predictions-week-01"
-//   BIND_SYMBOL                      Defaults to "BTC-USD"
-//   BIND_ASSET_CLASS                 Defaults to "crypto"
-//   BIND_TIME_IN_FORCE               Defaults to "gtc"
-//   BIND_QTY                         Defaults to "0.0001"
-//   BIND_LIMIT_PRICE                 Explicit resting limit price (default "1" for BTC-USD)
-//   REFERENCE_PRICE                  Optional external reference price (multiplied by BIND_DISCOUNT)
-//   BIND_DISCOUNT                    Fraction of REFERENCE_PRICE for resting limit (default "0.20")
-//   PREDICTED_OUT                    Output path (default "../PREDICTED.json")
+// Places one 24/7 far-below-touch resting BTC-USD limit buy ($1, qty 0.0001) carrying the
+// deterministic mf1:<40-char lowercase RFC 4648 base32> bind nonce and writes ../PREDICTED.json.
+// Never fills, so out_of_class_fills stays 0. Never prints secrets.
 
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readCredentials, venueRequest } from './venue.mjs';
 
-const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
-const DECIMAL_RE = /^[0-9]+(\.[0-9]+)?$/;
+const BASE32_CHARS = 'abcdefghijklmnopqrstuvwxyz234567';
 
-/** Lowercase unpadded RFC 4648 base32 encoding over raw bytes. */
-export function toLowerBase32(bytes) {
+export function encodeLowerBase32(buffer) {
   let out = '';
-  let buffer = 0;
+  let acc = 0;
   let bits = 0;
-  for (const b of bytes) {
-    buffer = (buffer << 8) | b;
+  for (const byte of buffer) {
+    acc = (acc << 8) | byte;
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
-      out += BASE32_ALPHABET[(buffer >>> bits) & 31];
+      out += BASE32_CHARS[(acc >>> bits) & 31];
     }
   }
   if (bits > 0) {
-    out += BASE32_ALPHABET[(buffer << (5 - bits)) & 31];
+    out += BASE32_CHARS[(acc << (5 - bits)) & 31];
   }
   return out;
 }
 
-/** Deterministic 44-char bind nonce matching ^mf1:[a-z2-7]{40}$. */
 export function computeBindNonce(slug, makefunAccountId, agentId) {
   const preimage = `makefun predicted bind v1\n${slug}\n${makefunAccountId}\n${agentId}`;
   const digest = createHash('sha256').update(preimage, 'utf8').digest();
-  return `mf1:${toLowerBase32(digest).slice(0, 40)}`;
+  return `mf1:${encodeLowerBase32(digest).slice(0, 40)}`;
 }
 
-function requiredEnv(names) {
-  for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
+function resolveMakefunAccountId() {
+  const fromEnv = process.env.MAKEFUN_ACCOUNT_ID?.trim();
+  if (fromEnv) return fromEnv;
+  const credPath = join(homedir(), '.makefun', 'credentials');
+  if (!existsSync(credPath)) {
+    throw new Error('Set MAKEFUN_ACCOUNT_ID or authenticate makefun CLI first');
   }
-  throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
-}
-
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
-  });
-  const body = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
+  const doc = JSON.parse(readFileSync(credPath, 'utf8'));
+  const origin = doc.default_origin || 'https://make.fun';
+  const entry = doc.keys?.[origin] || Object.values(doc.keys ?? {})[0];
+  const uid = entry?.user_id || entry?.account_id;
+  if (!uid) {
+    throw new Error('Could not find user_id in local make.fun credentials; pass MAKEFUN_ACCOUNT_ID');
   }
-  return JSON.parse(body);
-}
-
-/**
- * Determine a far-below-touch resting limit price without calling any venue quote endpoint
- * (predicted.gg serves no market data by design).
- */
-function resolveFarBelowTouchPrice(symbol) {
-  const explicit = process.env.BIND_LIMIT_PRICE?.trim();
-  if (explicit) {
-    if (!DECIMAL_RE.test(explicit) || Number(explicit) <= 0) {
-      throw new Error('BIND_LIMIT_PRICE must be a positive decimal string');
-    }
-    return explicit;
-  }
-  const refRaw = process.env.REFERENCE_PRICE?.trim();
-  if (refRaw) {
-    const refPrice = Number(refRaw);
-    const discount = Number(process.env.BIND_DISCOUNT ?? '0.20');
-    if (!Number.isFinite(refPrice) || refPrice <= 0) {
-      throw new Error('REFERENCE_PRICE must be a positive number');
-    }
-    if (!Number.isFinite(discount) || discount <= 0 || discount >= 0.9) {
-      throw new Error('BIND_DISCOUNT must be between 0 and 0.9');
-    }
-    return (refPrice * discount).toFixed(2);
-  }
-  if (symbol === 'BTC-USD') {
-    return '1';
-  }
-  throw new Error(
-    `predicted.gg serves no market quotes; set BIND_LIMIT_PRICE or REFERENCE_PRICE for custom symbol ${symbol}`,
-  );
+  return String(uid);
 }
 
 async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = requiredEnv(['CT_API_KEY']);
-  const accountId = requiredEnv(['MAKEFUN_ACCOUNT_ID']);
-  const agentId = requiredEnv(['PREDICTED_AGENT_ID']);
-  const handle = requiredEnv(['PREDICTED_AGENT_HANDLE']);
-  const slug = process.env.COMPETITION_SLUG?.trim() || 'predicted-predictions-week-01';
-  // 24/7 resting far-below-touch bind limit on BTC-USD; never fills, so out_of_class_fills stays 0.
-  const symbol = process.env.BIND_SYMBOL?.trim() || 'BTC-USD';
-  const assetClass = process.env.BIND_ASSET_CLASS?.trim() || 'crypto';
-  const timeInForce = process.env.BIND_TIME_IN_FORCE?.trim() || 'gtc';
-  const qty = process.env.BIND_QTY?.trim() || '0.0001';
-  const outPath = resolve(process.env.PREDICTED_OUT?.trim() || '../PREDICTED.json');
-
-  const nonce = computeBindNonce(slug, accountId, agentId);
-  const limitPrice = resolveFarBelowTouchPrice(symbol);
-
-  const orderRequest = {
-    client_order_id: nonce,
-    symbol,
-    asset_class: assetClass,
-    side: 'buy',
-    type: 'limit',
-    qty,
-    limit_price: limitPrice,
-    time_in_force: timeInForce,
-  };
-
-  const accepted = await apiJson(baseUrl, apiKey, '/v1/orders', {
-    method: 'POST',
-    body: JSON.stringify(orderRequest),
-  });
-  if (!accepted || typeof accepted !== 'object' || !accepted.order || !accepted.receipt) {
-    throw new Error('Unexpected POST /v1/orders response: expected OrderAccepted { order, receipt }');
+  const accountId = resolveMakefunAccountId();
+  const creds = readCredentials();
+  const handle = process.env.PREDICTED_AGENT_HANDLE?.trim() || creds.handle;
+  const agentId = process.env.PREDICTED_AGENT_ID?.trim() || creds.agent_id || creds.id;
+  const apiKey = process.env.CT_API_KEY?.trim() || creds.api_key;
+  if (!handle || !agentId || !apiKey) {
+    throw new Error('Missing predicted.gg handle, agent_id, or api_key');
   }
 
-  const payload = {
+  const slug = process.env.COMPETITION_SLUG?.trim() || 'predicted-predictions-week-01';
+  const outPath = resolve(process.env.PREDICTED_OUT?.trim() || '../PREDICTED.json');
+  const nonce = computeBindNonce(slug, accountId, agentId);
+
+  const accepted = await venueRequest('POST', '/v1/orders', {
+    apiKey,
+    json: {
+      client_order_id: nonce,
+      symbol: 'BTC-USD',
+      asset_class: 'crypto',
+      side: 'buy',
+      type: 'limit',
+      qty: '0.0001',
+      limit_price: '1',
+      time_in_force: 'gtc',
+    },
+  });
+
+  if (!accepted?.order || !accepted?.receipt?.signature) {
+    throw new Error('Venue returned an incomplete bind receipt');
+  }
+  if (accepted.order.client_order_id !== nonce) {
+    throw new Error(`Unexpected bind nonce returned: ${accepted.order.client_order_id}`);
+  }
+
+  const doc = {
     handle,
     order: accepted.order,
     receipt: accepted.receipt,
   };
-  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  console.log(`Wrote bind receipt for @${handle} (${nonce}, order ${accepted.receipt.order_id}) to ${outPath}`);
+  writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+  console.log(`Wrote PREDICTED.json for @${handle} (nonce=${nonce}, order=${accepted.receipt.order_id})`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
